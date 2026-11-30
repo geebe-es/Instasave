@@ -14,7 +14,7 @@ LOGGER = logging.getLogger(__name__)
 # Codes for which another anonymous channel may still find the publicly
 # available media. A genuinely restricted medium (private/login) also fails on
 # those channels, so falling back never bypasses an access control.
-_RETRYABLE_CODES = {"MEDIA_NOT_FOUND", "SOURCE_UNAVAILABLE", "SOURCE_ACCESS_RESTRICTED", "RESOLVE_TIMEOUT"}
+_RETRYABLE_CODES = {"MEDIA_NOT_FOUND", "SOURCE_UNAVAILABLE", "SOURCE_ACCESS_RESTRICTED", "RESOLVE_TIMEOUT", "RATE_LIMITED"}
 
 # A fallback only starts when it still has a realistic chance of finishing
 # before the global deadline; otherwise the user gets a fast, clear answer.
@@ -47,17 +47,45 @@ class InstagramResolver:
                 raise
             if not self._has_time():
                 raise self._timeout_error(error) from error
-            if self.webpage_resolver is not None:
+            media_fallback = (
+                getattr(self.webpage_resolver, "resolve_public_media", None)
+                if self.webpage_resolver is not None and mode != "video" and parsed.kind != "reel"
+                else None
+            )
+            # A rate-limited JSON API can still serve the public image endpoint
+            # used by embeds. Try that first because it is fast and lightweight.
+            media_tried = False
+            if error.code == "RATE_LIMITED" and media_fallback is not None:
+                media_tried = True
+                try:
+                    return media_fallback(parsed.normalized, parsed.code, mode)
+                except ServiceError as fallback_error:
+                    LOGGER.info("[resolver] public media fallback failed: %s", fallback_error.code)
+                    error = self._prefer_error(error, fallback_error)
+            if self.webpage_resolver is not None and self._has_time():
                 try:
                     return self.webpage_resolver.resolve(parsed.normalized, parsed.code, mode)
                 except ServiceError as fallback_error:
                     LOGGER.info("[resolver] webpage fallback also failed: %s", fallback_error.code)
-                    error = fallback_error
+                    error = self._prefer_error(error, fallback_error)
+                    if media_fallback is not None and not media_tried and self._has_time():
+                        try:
+                            return media_fallback(parsed.normalized, parsed.code, mode)
+                        except ServiceError as media_error:
+                            LOGGER.info("[resolver] public media fallback failed: %s", media_error.code)
+                            error = self._prefer_error(error, media_error)
             # yt-dlp is a video-only fallback. It is never used to circumvent an
             # access restriction and is tried only after a normal media miss.
             if parsed.kind == "reel" and self._has_time():
                 return self.ytdlp_resolver.resolve(parsed.normalized, parsed.code)
-            raise
+            raise error
+
+    @staticmethod
+    def _prefer_error(original: ServiceError, fallback: ServiceError) -> ServiceError:
+        """Keep the most actionable message when every channel fails."""
+        if fallback.code in {"RATE_LIMITED", "SOURCE_ACCESS_RESTRICTED"}:
+            return fallback
+        return original
 
     @staticmethod
     def _timeout_error(previous: ServiceError) -> ServiceError:

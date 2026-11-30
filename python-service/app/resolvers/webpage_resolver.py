@@ -131,6 +131,62 @@ class WebpageResolver:
             destination.unlink(missing_ok=True)
             raise ServiceError("DOWNLOAD_FAILED", "A transferência da mídia foi interrompida.", 502)
 
+    def _download_public_image(self, url: str, destination: Path, referer: str) -> None:
+        """Download an image served by Instagram's public media endpoint."""
+        response = None
+        written = 0
+        try:
+            response = requests.get(
+                url,
+                headers={
+                    **BROWSER_HEADERS,
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "Referer": referer,
+                },
+                timeout=(10, self.timeout_seconds),
+                stream=True,
+            )
+            content_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if response.status_code == 404:
+                raise ServiceError("MEDIA_NOT_FOUND", "O Instagram não disponibilizou esta imagem.", 404)
+            if response.status_code == 429:
+                raise ServiceError(
+                    "RATE_LIMITED",
+                    "O Instagram bloqueou temporariamente este computador. Aguarde alguns minutos ou conecte sua conta em Configurações.",
+                    429,
+                )
+            if response.status_code in {401, 403} or content_type == "text/html":
+                raise ServiceError(
+                    "SOURCE_ACCESS_RESTRICTED",
+                    "O Instagram exige login para liberar esta publicação. Conecte sua conta em Configurações.",
+                    403,
+                )
+            if response.status_code != 200 or not content_type.startswith("image/"):
+                raise ServiceError("SOURCE_UNAVAILABLE", "O Instagram não retornou uma imagem para esta publicação.", 503)
+            expected = response.headers.get("Content-Length")
+            if expected and self.store.max_bytes > 0 and int(expected) > self.store.max_bytes:
+                raise ServiceError("FILE_TOO_LARGE", "O arquivo excede o tamanho máximo permitido.", 413)
+            with destination.open("xb") as output:
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    written += len(chunk)
+                    if self.store.max_bytes > 0 and written > self.store.max_bytes:
+                        raise ServiceError("FILE_TOO_LARGE", "O arquivo excede o tamanho máximo permitido.", 413)
+                    output.write(chunk)
+        except requests.RequestException as error:
+            destination.unlink(missing_ok=True)
+            raise ServiceError("SOURCE_UNAVAILABLE", "Não foi possível obter a mídia pública no momento.", 503) from error
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+        finally:
+            if response is not None:
+                response.close()
+        if written == 0:
+            destination.unlink(missing_ok=True)
+            raise ServiceError("DOWNLOAD_FAILED", "A transferência da mídia foi interrompida.", 502)
+
     @staticmethod
     def _extension(url: str, default: str) -> str:
         extension = Path(urlparse(url).path).suffix.lstrip(".").lower()
@@ -209,6 +265,42 @@ class WebpageResolver:
         return self._save_image(entry, shortcode, position)
 
     # --- public API -----------------------------------------------------------
+
+    def resolve_public_media(self, normalized_url: str, shortcode: str, mode: str = "all") -> dict:
+        """Last-resort anonymous image fetch via Instagram's embed media endpoint.
+
+        Works when the JSON API rate-limits but still serves the image used by
+        public embeds. It returns the cover image only (carousels included); a
+        private or restricted medium answers with a login wall, which is reported
+        as such and never bypassed.
+        """
+        if mode == "video":
+            raise ServiceError("NO_VIDEO", "Esta publicação contém apenas imagens. Use o menu de imagens.", 404)
+        LOGGER.info("[webpage] public media shortcode=%s", shortcode)
+        media_url = f"https://www.instagram.com/p/{shortcode}/media/?size=l"
+        media_id, destination = self.store.reserve_path("jpg")
+        try:
+            self._download_public_image(media_url, destination, normalized_url)
+            destination, width, height = convert_to_png(destination)
+        except Exception:
+            destination.unlink(missing_ok=True)
+            raise
+        filename = media_filename(shortcode, 1, "png")
+        stored = self.store.register(media_id, destination, filename, width, height)
+        return {
+            "type": "image",
+            "media": [
+                {
+                    "id": stored.id,
+                    "type": "image",
+                    "width": width,
+                    "height": height,
+                    "format": "png",
+                    "filename": filename,
+                    "downloadEndpoint": f"/download/{stored.id}",
+                }
+            ],
+        }
 
     def resolve(self, normalized_url: str, shortcode: str, mode: str = "all") -> dict:
         try:

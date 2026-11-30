@@ -97,6 +97,34 @@ class WebpageResolverTests(unittest.TestCase):
             stored = store.register('limitless', path, 'large.png')
             self.assertEqual(stored.path.stat().st_size, 500_000)
 
+    def test_public_media_endpoint_saves_the_cover_image(self):
+        payload = png_bytes((1080, 1350))
+        response = get_response(200, str(len(payload)), (payload,))
+        response.headers = {'Content-Length': str(len(payload)), 'Content-Type': 'image/jpeg'}
+        with patch('app.resolvers.webpage_resolver.requests') as mock_requests:
+            mock_requests.get.return_value = response
+            result = self.resolver.resolve_public_media('https://www.instagram.com/p/Abcde12/', 'Abcde12')
+        self.assertEqual(result['type'], 'image')
+        self.assertEqual((result['media'][0]['width'], result['media'][0]['height']), (1080, 1350))
+        self.assertEqual(result['media'][0]['format'], 'png')
+        requested = mock_requests.get.call_args.args[0] if mock_requests.get.call_args.args else mock_requests.get.call_args.kwargs['url']
+        self.assertIn('/p/Abcde12/media/?size=l', requested)
+
+    def test_public_media_endpoint_reports_a_login_wall(self):
+        response = get_response(200, '500', (b'<html>login</html>',))
+        response.headers = {'Content-Length': '500', 'Content-Type': 'text/html; charset=utf-8'}
+        with patch('app.resolvers.webpage_resolver.requests.get', return_value=response):
+            with self.assertRaises(ServiceError) as raised:
+                self.resolver.resolve_public_media('https://www.instagram.com/p/Abcde12/', 'Abcde12')
+        self.assertEqual(raised.exception.code, 'SOURCE_ACCESS_RESTRICTED')
+
+    def test_public_media_endpoint_is_not_used_for_video_mode(self):
+        with patch('app.resolvers.webpage_resolver.requests') as mock_requests:
+            with self.assertRaises(ServiceError) as raised:
+                self.resolver.resolve_public_media('https://www.instagram.com/p/Abcde12/', 'Abcde12', 'video')
+        self.assertEqual(raised.exception.code, 'NO_VIDEO')
+        mock_requests.get.assert_not_called()
+
 
 class InstagramResolverFallbackTests(unittest.TestCase):
     def test_access_restricted_post_reaches_webpage_fallback(self):
@@ -132,3 +160,26 @@ class InstagramResolverFallbackTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 'LINK_INVALID')
         webpage.resolve.assert_not_called()
         ytdlp.resolve.assert_not_called()
+
+    def test_rate_limited_image_uses_public_media_endpoint_first(self):
+        primary = MagicMock()
+        primary.resolve.side_effect = ServiceError('RATE_LIMITED', 'slow down')
+        webpage = MagicMock()
+        webpage.resolve_public_media.return_value = {'type': 'image', 'media': [{'id': 'pub'}]}
+        resolver = InstagramResolver(primary, MagicMock(), webpage)
+        result = resolver.resolve('https://instagram.com/p/Abcde12/')
+        self.assertEqual(result, {'type': 'image', 'media': [{'id': 'pub'}]})
+        webpage.resolve_public_media.assert_called_with('https://www.instagram.com/p/Abcde12/', 'Abcde12', 'all')
+        webpage.resolve.assert_not_called()
+
+    def test_public_media_is_skipped_for_video_mode(self):
+        primary = MagicMock()
+        primary.resolve.side_effect = ServiceError('RATE_LIMITED', 'slow down')
+        webpage = MagicMock()
+        webpage.resolve.side_effect = ServiceError('RATE_LIMITED', 'still slow')
+        resolver = InstagramResolver(primary, MagicMock(), webpage)
+        with self.assertRaises(ServiceError) as raised:
+            resolver.resolve('https://instagram.com/p/Abcde12/', 'video')
+        self.assertEqual(raised.exception.code, 'RATE_LIMITED')
+        webpage.resolve_public_media.assert_not_called()
+        webpage.resolve.assert_called_once()
